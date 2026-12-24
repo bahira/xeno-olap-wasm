@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native
+        run: make native
+      - name: Exact scan, 256 MiB, checked against a full raw scan
+        run: ./build/olap_native --tiles 4096 --scan-gt
+      - name: Full 16 GiB build and exact query
+        run: ./build/olap_native --tiles 262144
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the WASM compiler
+        run: pip install ziglang
+      - name: Build zero-import wasm
+        run: make wasm ZIG="python -m ziglang"
+      - name: Run in Node (asserts zero imports)
+        run: node web/test_wasm.mjs 4096 15
+      - name: Cross-check wasm against native on the same tiles
+        run: |
+          make native
+          ./build/olap_native --tiles 4096 | grep '^PARAMS' > build/native.params
+          node web/test_wasm.mjs 4096 15 | grep '^PARAMS' > build/wasm.params
+          diff -u build/native.params build/wasm.params
+          echo "native and wasm agree byte for byte on the compressed store and the query"

@@ -1,0 +1,3 @@
+build/
+web/olap.wasm
+__pycache__/

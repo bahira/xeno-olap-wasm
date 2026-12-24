@@ -29,10 +29,10 @@ Timings vary with load; only the deterministic fields are asserted.
 | native, full raw-scan ground truth | 4,096 | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | 6 / 43.70 | 0.43 s |
 | native | 262,144 | **16.00 GiB** | **1,085.00 MiB** | **x15.1** | **99.9374%** | 164 / 45.40 | 32.77 s |
 | wasm32 (Node) | 4,096 | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | 6 / 43.70 | 2.06 s |
-| wasm32 (Node) | 262,144 | 16.00 GiB | 1,085.00 MiB | x15.1 | 99.9374% | 164 / 45.40 | see CI |
+| wasm32 (Node) | 262,144 | 16.00 GiB | 1,085.00 MiB | x15.1 | 99.9374% | 164 / 45.40 | 422.50 s |
 
-The native and wasm runs produce **identical** `PARAMS` lines (same compressed
-arena, same pruning, same COUNT/MAX); CI diffs them.
+The native and wasm runs produce **identical** `PARAMS` lines at both sizes
+(same compressed arena, same pruning, same COUNT/MAX); CI diffs them.
 
 ## Build and run
 
@@ -69,6 +69,6 @@ metrics (logical GiB, compressed MiB, pruning, COUNT/MAX, wasm memory).
   AVX2/OpenMP streams, and its numbers are not the original gate's numbers.
 - "SQL" here means one threshold predicate over the tile column: no parser,
   no joins, no column selection.
-- The 16 GiB build in a tab is single-threaded, blocks the UI and takes minutes;
-  the page warns before running it.
+- The 16 GiB build in a tab is single-threaded, blocks the UI and took 422.5 s
+  in Node (1,091.5 MiB of wasm memory); the page warns before running it.
 - No GPU or CUDA path is claimed or tested here.

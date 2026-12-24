@@ -16,7 +16,7 @@ jobs:
         run: ./build/olap_native --tiles 4096 --scan-gt
       - name: Full 16 GiB build and exact query
         run: ./build/olap_native --tiles 262144
-      - name: Persistent format: CSV -> .xolap -> exact column query
+      - name: "Persistent format: CSV -> .xolap -> exact column query"
         run: |
           python3 tools/make_csv.py build/demo.csv --rows 10000 --cols 8
           ./build/olap_native pack build/demo.csv build/demo.xolap

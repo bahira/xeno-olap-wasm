@@ -16,6 +16,15 @@ jobs:
         run: ./build/olap_native --tiles 4096 --scan-gt
       - name: Full 16 GiB build and exact query
         run: ./build/olap_native --tiles 262144
+      - name: Persistent format: CSV -> .xolap -> exact column query
+        run: |
+          python3 tools/make_csv.py build/demo.csv --rows 10000 --cols 8
+          ./build/olap_native pack build/demo.csv build/demo.xolap
+          ./build/olap_native info build/demo.xolap
+          ./build/olap_native query build/demo.xolap --thr 15 --col 3
+          ./build/olap_native query build/demo.xolap --thr 15
+      - name: Fuzz the codec on arbitrary float bit patterns
+        run: ./build/olap_native fuzz 30
 
   wasm:
     runs-on: ubuntu-latest
@@ -36,4 +45,26 @@ jobs:
           ./build/olap_native --tiles 4096 | grep '^PARAMS' > build/native.params
           node web/test_wasm.mjs 4096 15 | grep '^PARAMS' > build/wasm.params
           diff -u build/native.params build/wasm.params
-          echo "native and wasm agree byte for byte on the compressed store and the query"
+          echo "native and wasm agree on the compressed store and the query"
+      - name: Persistent format cross-check (native pack -> wasm load/query)
+        run: |
+          python3 tools/make_csv.py build/demo.csv --rows 10000 --cols 8
+          ./build/olap_native pack build/demo.csv build/demo.xolap
+          ./build/olap_native query build/demo.xolap --thr 15 --col 3 | grep '^QUERY' > build/native.query
+          node web/test_load.mjs build/demo.xolap 15 3 1 | grep '^QUERY' > build/wasm.query
+          diff -u build/native.query build/wasm.query
+          echo "wasm loads the .xolap and finds the same rows as native"
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native
+        run: make native
+      - name: Install DuckDB
+        run: pip install duckdb
+      - name: Report xeno-olap vs DuckDB (never asserts timings)
+        run: python tools/bench_duckdb.py --rows 200000

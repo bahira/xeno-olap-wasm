@@ -1,15 +1,18 @@
 // xeno-olap-wasm -- exact, envelope-pruned scans over compressed FP32 tiles.
 //
 // Scalar portable reimplementation of the XENO-OLAP-16G idea from
-// bahira/xeno-dna (MIT): a logical table of NTILES * 256 rows * 64 FP32
+// bahira/xeno-dna (MIT). A logical table of NTILES * 256 rows * 64 FP32
 // columns (64 KiB per tile) is stored losslessly as
 //   first row raw | rotation predictor | order-preserving float deltas |
 //   2-bit codes (0, -1, +1, escape) | zigzag varint exceptions,
-// plus one max-exponent byte per tile. A WHERE predicate can then skip a
-// whole tile without decompressing it when pow2(emax) <= threshold.
+// plus per-tile max-exponent and per-column min/max zone maps. A WHERE
+// predicate can then skip a whole tile without decompressing it.
 //
-// This file is freestanding: it compiles natively (gcc) and to wasm32 with
-// zero imports (zig cc -target wasm32-freestanding -nostdlib).
+// Persistent format (.xolap): 64-byte header, index (offsets, emax, zmin,
+// zmax), then the compressed arena; CRC32C covers index+arena.
+//
+// Freestanding: compiles natively (gcc) and to wasm32 with zero imports
+// (zig cc -target wasm32-freestanding -nostdlib).
 
 #include <stdint.h>
 #include <stddef.h>
@@ -19,7 +22,11 @@
 #define TILE_FLOATS (OLAP_T * OLAP_D)
 #define TILE_BYTES (TILE_FLOATS * 4)
 #define QBYTES ((OLAP_T - 1) * OLAP_D / 4)
-#define TILE_SCRATCH 16384
+#define TILE_SCRATCH (96 * 1024)
+
+#define XOLAP_MAGIC "XOLAP01"
+#define XOLAP_VERSION 1
+#define XOLAP_HEADER 64
 
 #ifdef __wasm__
 #define IS_WASM 1
@@ -82,9 +89,8 @@ static size_t g_pool_used, g_pool_cap;
 extern unsigned char __heap_base;
 static void pool_init(size_t cap_hint) {
     (void)cap_hint;
-    g_pool = &__heap_base;
+    if (!g_pool) g_pool = &__heap_base;
     g_pool_used = 0;
-    g_pool_cap = 0;
 }
 static int pool_reserve(size_t need) {
     size_t pages = (need + 65535) / 65536;
@@ -99,6 +105,10 @@ static void pool_init(size_t cap_hint) {
     g_pool_cap = g_pool ? cap_hint : 0;
 }
 static int pool_reserve(size_t need) { (void)need; return 0; }
+#endif
+
+#if IS_WASM
+static void pool_reset(void) { g_pool_used = 0; }
 #endif
 
 static void *pool_alloc(size_t n) {
@@ -121,6 +131,11 @@ static inline uint32_t f2u(float f) { union { float f; uint32_t u; } v; v.f = f;
 static inline float u2f(uint32_t u) { union { float f; uint32_t u; } v; v.u = u; return v.f; }
 static inline uint32_t phi32(uint32_t u) { return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 static inline uint32_t phi32_inv(uint32_t p) { return (p & 0x80000000u) ? (p & 0x7FFFFFFFu) : ~p; }
+
+static inline uint32_t rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t rd_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline void wr_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void wr_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static int is_fault_tile(uint64_t tid, int *out_t, int *out_d, float *out_val) {
     uint64_t h = splitmix64(tid ^ 0xFEEDFACECAFE1234ULL);
@@ -175,12 +190,19 @@ static inline int32_t dec_sv(const uint8_t **p) {
     return (int32_t)((z >> 1) ^ (0U - (z & 1U)));
 }
 
-// Returns 0 if the tile does not fit in TILE_SCRATCH.
-static size_t compress_tile(const float *tile, uint8_t *out, uint8_t *out_emax) {
+// Optional per-column zone maps are updated in the same pass as emax.
+static size_t compress_tile(const float *tile, uint8_t *out, uint8_t *out_emax, float *zmin, float *zmax) {
     uint8_t emax = 0;
+    if (zmin) for (int d = 0; d < OLAP_D; d++) { zmin[d] = 3.4028235e38f; zmax[d] = -3.4028235e38f; }
     for (int i = 0; i < TILE_FLOATS; i++) {
-        uint8_t ex = (uint8_t)((f2u(tile[i]) >> 23) & 0xFFU);
+        float v = tile[i];
+        uint8_t ex = (uint8_t)((f2u(v) >> 23) & 0xFFU);
         if (ex > emax) emax = ex;
+        if (zmin) {
+            int d = i & (OLAP_D - 1);
+            if (v < zmin[d]) zmin[d] = v;
+            if (v > zmax[d]) zmax[d] = v;
+        }
     }
     *out_emax = emax;
     memcpy(out, tile, OLAP_D * sizeof(float));
@@ -229,65 +251,211 @@ static void decompress_tile(const uint8_t *in, float *tile) {
     }
 }
 
-static void init_pow2(float *p) {
-    for (int e = 0; e < 256; e++)
-        p[e] = (e == 0) ? 0.0f : (e >= 254 ? 3.4028235e38f : u2f((uint32_t)(e + 1) << 23));
-}
-
 static uint64_t milli(float v) { return v <= 0.0f ? 0 : (uint64_t)(v * 1000.0f + 0.5f); }
 
+// ---------------------------------------------------------------- CRC32C
+static uint32_t g_crc_table[256];
+static int g_crc_ready;
+
+static void crc_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+        g_crc_table[i] = c;
+    }
+    g_crc_ready = 1;
+}
+static uint32_t crc_update(uint32_t c, const void *p, size_t n) {
+    const uint8_t *s = (const uint8_t *)p;
+    while (n--) c = g_crc_table[(c ^ *s++) & 0xFFu] ^ (c >> 8);
+    return c;
+}
+static uint32_t crc32c2(const void *a, size_t na, const void *b, size_t nb) {
+    if (!g_crc_ready) crc_init();
+    uint32_t c = 0xFFFFFFFFu;
+    if (na) c = crc_update(c, a, na);
+    if (nb) c = crc_update(c, b, nb);
+    return ~c;
+}
+
+// ---------------------------------------------------------------- store
+// index layout: u64 offsets[n] | u8 emax[n] | pad8 | f32 zmin[n*64] | f32 zmax[n*64]
+typedef struct {
+    uint32_t ntiles;
+    uint8_t *index;
+    uint8_t *arena;
+    uint64_t arena_bytes;
+} Store;
+
+static size_t idx_zmin_off(uint32_t n) { size_t o = (size_t)n * 8 + n; return (o + 7) & ~(size_t)7; }
+static size_t idx_zmax_off(uint32_t n) { return idx_zmin_off(n) + (size_t)n * OLAP_D * 4; }
+static size_t index_bytes_for(uint32_t n) { return (idx_zmax_off(n) + (size_t)n * OLAP_D * 4 + 15) & ~(size_t)15; }
+
+static uint64_t *st_offs(const Store *s) { return (uint64_t *)s->index; }
+static uint8_t *st_emax(const Store *s) { return s->index + (size_t)s->ntiles * 8; }
+static float *st_zmin(const Store *s) { return (float *)(s->index + idx_zmin_off(s->ntiles)); }
+static float *st_zmax(const Store *s) { return (float *)(s->index + idx_zmax_off(s->ntiles)); }
+
+static float g_dec[TILE_FLOATS];  // decompression scratch (64 KiB, static: no big stack)
+
+// columns: 0..63; col < 0 means "any column". check: also scan without pruning.
+static void store_query(const Store *st, float thr, int col, int check,
+                        uint64_t *count, float *maxv, uint64_t *pruned,
+                        uint64_t *gt_count, float *gt_max) {
+    float *zmax = st_zmax(st);
+    *count = 0; *maxv = -1.0f; *pruned = 0;
+    for (uint32_t tid = 0; tid < st->ntiles; tid++) {
+        int skip;
+        if (col >= 0) skip = zmax[(size_t)tid * OLAP_D + col] <= thr;
+        else {
+            skip = 1;
+            for (int d = 0; d < OLAP_D; d++) if (zmax[(size_t)tid * OLAP_D + d] > thr) { skip = 0; break; }
+        }
+        if (skip) { (*pruned)++; continue; }
+        decompress_tile(st->arena + st_offs(st)[tid], g_dec);
+        if (col >= 0) {
+            for (int t = 0; t < OLAP_T; t++) {
+                float v = g_dec[t * OLAP_D + col];
+                if (v > thr) { (*count)++; if (v > *maxv) *maxv = v; }
+            }
+        } else {
+            for (int k = 0; k < TILE_FLOATS; k++) {
+                float v = g_dec[k];
+                if (v > thr) { (*count)++; if (v > *maxv) *maxv = v; }
+            }
+        }
+    }
+    *gt_count = 0; *gt_max = -1.0f;
+    if (check) {
+        for (uint32_t tid = 0; tid < st->ntiles; tid++) {
+            decompress_tile(st->arena + st_offs(st)[tid], g_dec);
+            if (col >= 0) {
+                for (int t = 0; t < OLAP_T; t++) {
+                    float v = g_dec[t * OLAP_D + col];
+                    if (v > thr) { (*gt_count)++; if (v > *gt_max) *gt_max = v; }
+                }
+            } else {
+                for (int k = 0; k < TILE_FLOATS; k++) {
+                    float v = g_dec[k];
+                    if (v > thr) { (*gt_count)++; if (v > *gt_max) *gt_max = v; }
+                }
+            }
+        }
+    }
+}
+
+static int same_query(uint64_t count, float maxv, uint64_t gt_count, float gt_max) {
+    return count == gt_count && (count == 0 || maxv == gt_max);
+}
+
+static int build_generated(uint32_t tiles, Store *st, int with_zones) {
+    st->ntiles = tiles;
+    size_t ib = index_bytes_for(tiles);
+    st->index = (uint8_t *)pool_alloc(ib);
+    if (!st->index) return 0;
+    memset(st->index, 0, ib);
+    float *raw = (float *)pool_alloc(TILE_BYTES);
+    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
+    if (!raw || !scratch) return 0;
+    uint8_t *arena = 0;
+    uint64_t used = 0;
+    for (uint32_t tid = 0; tid < tiles; tid++) {
+        gen_tile(tid, raw);
+        float *zm = with_zones ? st_zmin(st) + (size_t)tid * OLAP_D : 0;
+        float *zx = with_zones ? st_zmax(st) + (size_t)tid * OLAP_D : 0;
+        size_t len = compress_tile(raw, scratch, &st_emax(st)[tid], zm, zx);
+        if (!len) return 0;
+        uint8_t *dst = (uint8_t *)pool_alloc(len);
+        if (!dst) return 0;
+        if (!arena) arena = dst;
+        memcpy(dst, scratch, len);
+        st_offs(st)[tid] = (uint64_t)(dst - arena);
+        used += len;
+    }
+    st->arena = arena;
+    st->arena_bytes = used;
+    return 1;
+}
+
+#if !IS_WASM
+static int store_save(const Store *st, const char *path) {
+    size_t ib = index_bytes_for(st->ntiles);
+    uint32_t crc = crc32c2(st->index, ib, st->arena, (size_t)st->arena_bytes);
+    uint8_t hdr[XOLAP_HEADER];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, XOLAP_MAGIC, 8);
+    wr_u32(hdr + 8, XOLAP_VERSION);
+    wr_u32(hdr + 12, XOLAP_HEADER);
+    wr_u64(hdr + 16, st->ntiles);
+    wr_u64(hdr + 24, OLAP_T);
+    wr_u64(hdr + 32, OLAP_D);
+    wr_u64(hdr + 40, st->arena_bytes);
+    wr_u64(hdr + 48, ib);
+    wr_u32(hdr + 56, crc);
+    wr_u32(hdr + 60, 0);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr)
+          && fwrite(st->index, 1, ib, f) == ib
+          && fwrite(st->arena, 1, (size_t)st->arena_bytes, f) == (size_t)st->arena_bytes;
+    fclose(f);
+    return ok;
+}
+#endif
+
+// Validates a serialized store in place (the blob must outlive the Store).
+static int store_load(const uint8_t *blob, size_t len, Store *st) {
+    if (len < XOLAP_HEADER || memcmp(blob, XOLAP_MAGIC, 8) != 0) return 1;
+    if (rd_u32(blob + 8) != XOLAP_VERSION || rd_u32(blob + 12) != XOLAP_HEADER) return 1;
+    uint64_t n = rd_u64(blob + 16);
+    if (rd_u64(blob + 24) != OLAP_T || rd_u64(blob + 32) != OLAP_D) return 1;
+    if (n == 0 || n > 0xFFFFFFFFULL) return 2;
+    uint64_t ab = rd_u64(blob + 40), ib = rd_u64(blob + 48);
+    if (ib != index_bytes_for((uint32_t)n)) return 2;
+    if ((uint64_t)XOLAP_HEADER + ib + ab != len) return 2;
+    uint32_t want = rd_u32(blob + 56);
+    uint32_t got = crc32c2(blob + XOLAP_HEADER, (size_t)ib, blob + XOLAP_HEADER + ib, (size_t)ab);
+    if (want != got) return 3;
+    st->ntiles = (uint32_t)n;
+    st->index = (uint8_t *)(blob + XOLAP_HEADER);
+    st->arena = (uint8_t *)(blob + XOLAP_HEADER + ib);
+    st->arena_bytes = ab;
+    return 0;
+}
+
+// ---------------------------------------------------------------- synthetic run
 // res: 0 tiles, 1 logical bytes, 2 arena bytes, 3 pruned tiles, 4 count,
 //      5 max_milli, 6 roundtrip errors, 7 gt count, 8 gt max_milli.
 static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
     if (tiles == 0) return 5;
-    size_t cap_hint = (size_t)tiles * 4600 + (size_t)tiles * 8 + tiles
+    size_t cap_hint = (size_t)tiles * 4600 + index_bytes_for(tiles)
                     + (size_t)4 * TILE_BYTES + (size_t)16 * 1024 * 1024;
     pool_init(cap_hint);
-    uint64_t *offs = (uint64_t *)pool_alloc((size_t)tiles * sizeof(uint64_t));
-    uint8_t *emax = (uint8_t *)pool_alloc(tiles);
-    float *raw = (float *)pool_alloc(TILE_BYTES);
-    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
-    if (!offs || !emax || !raw || !scratch) return 1;
-
-    uint8_t *arena = 0;
-    size_t arena_used = 0;
-    for (uint32_t tid = 0; tid < tiles; tid++) {
-        gen_tile(tid, raw);
-        size_t len = compress_tile(raw, scratch, &emax[tid]);
-        if (!len) return 4;
-        uint8_t *dst = (uint8_t *)pool_alloc(len);
-        if (!dst) return 1;
-        if (!arena) arena = dst;
-        memcpy(dst, scratch, len);
-        offs[tid] = (uint64_t)(dst - arena);
-        arena_used += len;
-    }
-
-    float *dec = (float *)pool_alloc(TILE_BYTES);
-    if (!dec) return 1;
+    Store st;
+    if (!build_generated(tiles, &st, 0)) return 1;
 
     uint64_t errs = 0;
+    float *raw = (float *)pool_alloc(TILE_BYTES);
+    if (!raw) return 1;
     uint32_t checks = tiles < 200 ? tiles : 200;
     for (uint32_t i = 0; i < checks; i++) {
         uint64_t tid = splitmix64((uint64_t)i + 42) % tiles;
         gen_tile(tid, raw);
-        decompress_tile(arena + offs[tid], dec);
-        if (memcmp(raw, dec, TILE_BYTES) != 0) errs++;
+        decompress_tile(st.arena + st_offs(&st)[tid], g_dec);
+        if (memcmp(raw, g_dec, TILE_BYTES) != 0) errs++;
     }
 
-    float pow2e[256];
-    init_pow2(pow2e);
-    uint64_t count = 0, pruned = 0;
-    float maxv = -1.0f;
+    uint64_t count = 0, pruned = 0, gt_count = 0;
+    float maxv = -1.0f, gt_max = -1.0f;
     for (uint32_t tid = 0; tid < tiles; tid++) {
-        if (pow2e[emax[tid]] <= thr) { pruned++; continue; }
-        decompress_tile(arena + offs[tid], dec);
+        float *pow2e = 0; (void)pow2e;
+        uint8_t em = st_emax(&st)[tid];
+        float bound = (em == 0) ? 0.0f : (em >= 254 ? 3.4028235e38f : u2f((uint32_t)(em + 1) << 23));
+        if (bound <= thr) { pruned++; continue; }
+        decompress_tile(st.arena + st_offs(&st)[tid], g_dec);
         for (int k = 0; k < TILE_FLOATS; k++)
-            if (dec[k] > thr) { count++; if (dec[k] > maxv) maxv = dec[k]; }
+            if (g_dec[k] > thr) { count++; if (g_dec[k] > maxv) maxv = g_dec[k]; }
     }
-
-    uint64_t gt_count = 0;
-    float gt_max = -1.0f;
     for (uint32_t tid = 0; tid < tiles; tid++) {
         float fv;
         if (is_fault_tile(tid, 0, 0, &fv) && fv > thr) { gt_count++; if (fv > gt_max) gt_max = fv; }
@@ -310,7 +478,7 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
 
     res[0] = tiles;
     res[1] = (uint64_t)tiles * TILE_BYTES;
-    res[2] = arena_used;
+    res[2] = st.arena_bytes;
     res[3] = pruned;
     res[4] = count;
     res[5] = milli(maxv);
@@ -320,17 +488,227 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
     return status;
 }
 
+// ---------------------------------------------------------------- CSV / fuzz (native)
+#if !IS_WASM
+static int parse_row(char *line, float *vals, int maxc) {
+    int n = 0;
+    char *p = line;
+    while (n < maxc) {
+        char *end;
+        float v = strtof(p, &end);
+        if (end == p) break;
+        vals[n++] = v;
+        p = end;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == ',' || *p == ';') p++;
+        else break;
+    }
+    return n;
+}
+
+static int count_csv(const char *path, uint64_t *rows) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[65536];
+    uint64_t n = 0;
+    int first = 1;
+    while (fgets(line, sizeof(line), f)) {
+        float tmp[OLAP_D];
+        int k = parse_row(line, tmp, OLAP_D);
+        if (k == 0) { if (first) { first = 0; continue; } else continue; }
+        first = 0;
+        n++;
+    }
+    fclose(f);
+    *rows = n;
+    return 1;
+}
+
+static int build_from_csv(const char *path, Store *st) {
+    uint64_t rows = 0;
+    if (!count_csv(path, &rows)) return 0;
+    if (rows == 0) return 0;
+    uint32_t tiles = (uint32_t)((rows + OLAP_T - 1) / OLAP_T);
+    st->ntiles = tiles;
+    size_t ib = index_bytes_for(tiles);
+    st->index = (uint8_t *)pool_alloc(ib);
+    if (!st->index) return 0;
+    memset(st->index, 0, ib);
+    float *tile = (float *)pool_alloc(TILE_BYTES);
+    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
+    if (!tile || !scratch) return 0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[65536];
+    uint8_t *arena = 0;
+    uint64_t used = 0;
+    uint32_t tid = 0, fill = 0;
+    int first = 1, eof = 0;
+    memset(tile, 0, TILE_BYTES);
+    while (tid < tiles) {
+        if (!eof && fgets(line, sizeof(line), f)) {
+            float vals[OLAP_D];
+            int k = parse_row(line, vals, OLAP_D);
+            if (k == 0 && first) { first = 0; continue; }
+            first = 0;
+            if (k > 0) {
+                for (int d = 0; d < OLAP_D; d++) tile[fill * OLAP_D + d] = (d < k) ? vals[d] : 0.0f;
+                fill++;
+            }
+        } else eof = 1;
+        if (fill == OLAP_T || (eof && fill > 0)) {
+            for (int t = fill; t < OLAP_T; t++)
+                for (int d = 0; d < OLAP_D; d++) tile[t * OLAP_D + d] = 0.0f;
+            size_t len = compress_tile(tile, scratch, &st_emax(st)[tid],
+                                      st_zmin(st) + (size_t)tid * OLAP_D, st_zmax(st) + (size_t)tid * OLAP_D);
+            if (!len) { fclose(f); return 0; }
+            uint8_t *dst = (uint8_t *)pool_alloc(len);
+            if (!dst) { fclose(f); return 0; }
+            if (!arena) arena = dst;
+            memcpy(dst, scratch, len);
+            st_offs(st)[tid] = (uint64_t)(dst - arena);
+            used += len;
+            tid++;
+            fill = 0;
+            memset(tile, 0, TILE_BYTES);
+            if (eof) break;
+        }
+    }
+    fclose(f);
+    st->arena = arena;
+    st->arena_bytes = used;
+    return tid == tiles;
+}
+
+static int run_csv_pack(const char *in, const char *out) {
+    pool_init(64ULL * 1024 * 1024);
+    Store st;
+    if (!build_from_csv(in, &st)) { fprintf(stderr, "pack: could not read/compress %s\n", in); return 1; }
+    if (!store_save(&st, out)) { fprintf(stderr, "pack: could not write %s\n", out); return 1; }
+    printf("PACKED %s -> %s | ntiles=%u logical=%llu arena=%llu index=%llu\n",
+           in, out, st.ntiles, (unsigned long long)st.ntiles * TILE_BYTES,
+           (unsigned long long)st.arena_bytes, (unsigned long long)index_bytes_for(st.ntiles));
+    return 0;
+}
+
+static uint8_t *read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long n = ftell(f);
+    if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    uint8_t *p = (uint8_t *)pool_alloc((size_t)n);
+    if (!p) { fclose(f); return 0; }
+    size_t got = fread(p, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) return 0;
+    *out_len = (size_t)n;
+    return p;
+}
+
+static int run_file_query(const char *path, float thr, int col, int check) {
+    pool_init(64ULL * 1024 * 1024);
+    size_t len = 0;
+    uint8_t *blob = read_file(path, &len);
+    if (!blob) { fprintf(stderr, "query: cannot read %s\n", path); return 1; }
+    Store st;
+    int ls = store_load(blob, len, &st);
+    if (ls) { printf("QUERY ntiles=0 col=%d thr_milli=%llu pruned=0 count=0 max_milli=0 gt_count=0 gt_max_milli=0 status=%d\n",
+                    col, (unsigned long long)milli(thr), 4 + ls); return 1; }
+    uint64_t count, pruned, gt_count;
+    float maxv, gt_max;
+    store_query(&st, thr, col, check, &count, &maxv, &pruned, &gt_count, &gt_max);
+    int status = check ? (same_query(count, maxv, gt_count, gt_max) ? 0 : 3) : 0;
+    printf("QUERY ntiles=%u col=%d thr_milli=%llu pruned=%llu count=%llu max_milli=%llu gt_count=%llu gt_max_milli=%llu status=%d\n",
+           st.ntiles, col, (unsigned long long)milli(thr),
+           (unsigned long long)pruned, (unsigned long long)count, (unsigned long long)milli(maxv),
+           (unsigned long long)gt_count, (unsigned long long)milli(gt_max), status);
+    return status;
+}
+
+static int run_file_info(const char *path) {
+    pool_init(64ULL * 1024 * 1024);
+    size_t len = 0;
+    uint8_t *blob = read_file(path, &len);
+    if (!blob) return 1;
+    Store st;
+    int ls = store_load(blob, len, &st);
+    if (ls) { printf("INFO invalid (status=%d)\n", ls); return 1; }
+    printf("INFO ntiles=%u rows=%d cols=%d logical=%llu arena=%llu index=%llu file=%llu crc=OK\n",
+           st.ntiles, OLAP_T, OLAP_D, (unsigned long long)st.ntiles * TILE_BYTES,
+           (unsigned long long)st.arena_bytes, (unsigned long long)index_bytes_for(st.ntiles),
+           (unsigned long long)len);
+    return 0;
+}
+
+static int run_fuzz(uint32_t iters) {
+    pool_init(64ULL * 1024 * 1024);
+    float *raw = (float *)pool_alloc(TILE_BYTES);
+    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
+    if (!raw || !scratch) return 1;
+    uint32_t bad = 0;
+    for (uint32_t it = 0; it < iters; it++) {
+        uint64_t h = splitmix64(it + 99);
+        for (int i = 0; i < TILE_FLOATS; i++) {
+            h = splitmix64(h);
+            raw[i] = u2f((uint32_t)h);  // arbitrary bit patterns, including NaN/Inf/denormals
+        }
+        uint8_t em;
+        size_t len = compress_tile(raw, scratch, &em, 0, 0);
+        if (!len) { bad++; continue; }
+        decompress_tile(scratch, g_dec);
+        if (memcmp(raw, g_dec, TILE_BYTES) != 0) bad++;
+    }
+    printf("FUZZ %u tiles of random bit patterns: %s (%u failures)\n", iters, bad ? "FAIL" : "PASS", bad);
+    return bad ? 1 : 0;
+}
+#endif
+
 // ---------------------------------------------------------------- wasm ABI
 #if IS_WASM
 static uint64_t g_results[10];
+static Store g_file_store;
 
 __attribute__((export_name("results_ptr"))) uint64_t *results_ptr(void) { return g_results; }
+__attribute__((export_name("reset"))) void wasm_reset(void) { pool_reset(); }
+__attribute__((export_name("alloc"))) uint32_t wasm_alloc(uint32_t n) {
+    if (!g_pool) pool_init(0);
+    void *p = pool_alloc(n);
+    return p ? (uint32_t)(size_t)p : 0;
+}
 
-__attribute__((export_name("run"))) uint32_t run(uint32_t tiles, uint32_t thr_milli) {
+__attribute__((export_name("run"))) uint32_t wasm_run(uint32_t tiles, uint32_t thr_milli) {
+    pool_init(0);
     float thr = (float)thr_milli / 1000.0f;
     uint64_t res[9];
     int status = run_all(tiles, thr, 0, res);
     for (int i = 0; i < 9; i++) g_results[i] = res[i];
+    g_results[9] = (uint64_t)status;
+    return (uint32_t)status;
+}
+
+// Loads a .xolap blob already copied into wasm memory at ptr.
+__attribute__((export_name("load"))) uint32_t wasm_load(uint32_t ptr, uint32_t len) {
+    return (uint32_t)store_load((const uint8_t *)(size_t)ptr, len, &g_file_store);
+}
+
+__attribute__((export_name("query"))) uint32_t wasm_query(uint32_t thr_milli, int32_t col, uint32_t check) {
+    if (col >= OLAP_D) return 1;
+    uint64_t count, pruned, gt_count;
+    float maxv, gt_max;
+    store_query(&g_file_store, (float)thr_milli / 1000.0f, col, (int)check,
+                &count, &maxv, &pruned, &gt_count, &gt_max);
+    int status = (check && !same_query(count, maxv, gt_count, gt_max)) ? 3 : 0;
+    g_results[0] = g_file_store.ntiles;
+    g_results[1] = (uint64_t)g_file_store.ntiles * TILE_BYTES;
+    g_results[2] = g_file_store.arena_bytes;
+    g_results[3] = pruned;
+    g_results[4] = count;
+    g_results[5] = milli(maxv);
+    g_results[6] = gt_count;
+    g_results[7] = milli(gt_max);
+    g_results[8] = (uint64_t)(uint32_t)col;
     g_results[9] = (uint64_t)status;
     return (uint32_t)status;
 }
@@ -340,7 +718,42 @@ __attribute__((export_name("run"))) uint32_t run(uint32_t tiles, uint32_t thr_mi
 #if !IS_WASM
 static double now_s(void) { return (double)clock() / (double)CLOCKS_PER_SEC; }
 
+static void usage(const char *argv0) {
+    fprintf(stderr,
+            "usage:\n"
+            "  %s [--tiles N] [--thr X] [--scan-gt]      synthetic run\n"
+            "  %s pack INPUT.csv OUTPUT.xolap\n"
+            "  %s query FILE.xolap [--thr X] [--col K] [--no-check]\n"
+            "  %s info FILE.xolap\n"
+            "  %s fuzz [ITERS]\n", argv0, argv0, argv0, argv0, argv0);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && (!strcmp(argv[1], "pack") || !strcmp(argv[1], "query")
+                     || !strcmp(argv[1], "info") || !strcmp(argv[1], "fuzz"))) {
+        if (!strcmp(argv[1], "pack")) {
+            if (argc < 4) { usage(argv[0]); return 2; }
+            return run_csv_pack(argv[2], argv[3]);
+        }
+        if (!strcmp(argv[1], "info")) {
+            if (argc < 3) { usage(argv[0]); return 2; }
+            return run_file_info(argv[2]);
+        }
+        if (!strcmp(argv[1], "fuzz")) return run_fuzz(argc > 2 ? (uint32_t)strtoul(argv[2], 0, 10) : 50);
+        const char *path = 0;
+        float thr = 15.0f;
+        int col = -1, check = 1;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--thr") && i + 1 < argc) thr = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--col") && i + 1 < argc) col = (int)strtol(argv[++i], 0, 10);
+            else if (!strcmp(argv[i], "--no-check")) check = 0;
+            else if (argv[i][0] != '-' && !path) path = argv[i];
+            else { usage(argv[0]); return 2; }
+        }
+        if (!path) { usage(argv[0]); return 2; }
+        return run_file_query(path, thr, col, check);
+    }
+
     uint32_t tiles = 4096;
     float thr = 15.0f;
     int scan_gt = 0;
@@ -348,9 +761,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = (uint32_t)strtoul(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--thr") && i + 1 < argc) thr = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--scan-gt")) scan_gt = 1;
-        else { fprintf(stderr, "usage: %s [--tiles N] [--thr X] [--scan-gt]\n", argv[0]); return 2; }
+        else { usage(argv[0]); return 2; }
     }
-    uint64_t res[9];
+    uint64_t res[9] = {0};
     double t0 = now_s();
     int status = run_all(tiles, thr, scan_gt, res);
     double dt = now_s() - t0;

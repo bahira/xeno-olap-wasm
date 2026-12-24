@@ -55,4 +55,50 @@ function run() {
 }
 
 el('run').addEventListener('click', run);
+
+let loadedBytes = 0;
+
+function showQuery(status, thr, col) {
+  const ex = state.instance.exports;
+  const r = new BigUint64Array(ex.memory.buffer, Number(ex.results_ptr()), 10);
+  el('fout').textContent = [
+    `status      ${status}${status === 0 ? '  (exact: compressed scan == ground truth)' : '  (MISMATCH or bad file)'}`,
+    `tiles       ${Number(r[0]).toLocaleString('en-US')}`,
+    `logical     ${(Number(r[1]) / 1073741824).toFixed(2)} GiB`,
+    `compressed  ${(Number(r[2]) / 1048576).toFixed(2)} MiB`,
+    `pruned      ${Number(r[3]).toLocaleString('en-US')} tiles`,
+    `WHERE c${col} > ${thr.toFixed(2)}:  COUNT ${Number(r[4]).toLocaleString('en-US')}   MAX ${(Number(r[5]) / 1000).toFixed(2)}`,
+    `ground truth:          COUNT ${Number(r[6]).toLocaleString('en-US')}   MAX ${(Number(r[7]) / 1000).toFixed(2)}`,
+  ].join('\n');
+}
+
+el('file').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  el('frun').disabled = true;
+  try {
+    const buf = await file.arrayBuffer();
+    const ex = state.instance.exports;
+    ex.reset();
+    const ptr = Number(ex.alloc(buf.byteLength));
+    if (!ptr) throw new Error('wasm alloc failed');
+    new Uint8Array(ex.memory.buffer, ptr, buf.byteLength).set(new Uint8Array(buf));
+    const st = ex.load(ptr, buf.byteLength);
+    if (st) throw new Error(`load rejected the file (status ${st})`);
+    loadedBytes = buf.byteLength;
+    el('fstatus').textContent = `loaded ${file.name}: ${(buf.byteLength / 1048576).toFixed(2)} MiB, CRC OK`;
+    el('frun').disabled = false;
+  } catch (e) {
+    el('fstatus').textContent = 'load error: ' + e.message;
+  }
+});
+
+el('frun').addEventListener('click', () => {
+  const thr = Number(el('fthr').value);
+  const col = Number(el('col').value);
+  const check = loadedBytes < 64 * 1048576 ? 1 : 0;
+  const status = state.instance.exports.query(Math.round(thr * 1000), col, check);
+  showQuery(status, thr, col);
+});
+
 loadWasm().catch((e) => { el('status').textContent = 'load error: ' + e.message; });

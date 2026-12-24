@@ -54,11 +54,22 @@
     <pre id="out">Run to build the compressed store and execute the exact scan.</pre>
   </div>
 
+  <div class="panel" style="margin-top:18px">
+    <div class="row">
+      <label>.xolap file <input id="file" type="file" accept=".xolap"></label>
+      <label>column <input id="col" type="number" value="3" style="width:90px"></label>
+      <label>WHERE val &gt; <input id="fthr" type="number" step="0.1" value="15" style="width:110px"></label>
+      <button id="frun" disabled>Query file</button>
+    </div>
+    <p id="fstatus">Load a store built with <code>xeno-olap pack INPUT.csv OUT.xolap</code>.</p>
+    <pre id="fout"></pre>
+  </div>
+
   <p class="note">
     COUNT and MAX are checked against the generator ground truth on every run.
-    The 16 GiB build takes about seven minutes and ~1.1 GiB of wasm memory on a desktop
-    (measured: 422.5 s, 1,091.5 MiB in Node); the compressed store is ~1,085 MiB for
-    16 GiB logical (x15.1).
+    The 16 GiB build takes several minutes and ~1.2 GiB of wasm memory on a desktop;
+    the compressed store is ~1,085 MiB for 16 GiB logical (x15.1), plus 128 MiB
+    of zone maps.
   </p>
 </main>
 <script src="./app.js"></script>

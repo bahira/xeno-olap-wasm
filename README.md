@@ -1,6 +1,6 @@
 # xeno-olap-wasm
 
-**16 GiB of logical data, exact `WHERE` scans, ~1.1 GiB of RAM, zero-import WebAssembly.**
+**16 GiB of logical data, exact `WHERE` scans, ~1.2 GiB of RAM, zero-import WebAssembly.**
 
 An independent, scalar reimplementation of the XENO-OLAP-16G idea from
 [bahira/xeno-dna](https://github.com/bahira/xeno-dna) (MIT). A logical table of
@@ -9,66 +9,105 @@ An independent, scalar reimplementation of the XENO-OLAP-16G idea from
 - the first row raw, then a 64-dim rotation predictor;
 - order-preserving float deltas with 2-bit codes (`0`, `-1`, `+1`, escape) and
   zigzag varint exceptions;
-- one max-exponent byte per tile.
+- per-tile max exponent and **per-column min/max zone maps**.
 
-A scan of `WHERE val > threshold` uses that envelope to **skip a tile without
-decompressing it** when `2^(emax-126) <= threshold`. Pruning is exact: a skipped
-tile cannot contain a match, so `COUNT` and `MAX` equal a full raw scan.
+A scan of `WHERE col > threshold` skips a tile without decompressing it when
+its zone map cannot contain a match. Pruning is exact: a skipped tile cannot
+contain a match, and the CLI checks `COUNT`/`MAX` against a full decompressed
+scan.
 
 The same C file compiles natively (gcc) and to `wasm32` freestanding with
-**zero imports** (Zig/clang, `-nostdlib`), so the whole engine runs in a browser
-tab with no JS glue inside the wasm binary.
+**zero imports** (Zig/clang, `-nostdlib`), so the engine runs in a browser tab.
+A persistent `.xolap` format (64-byte header, offsets, emax, zone maps, arena,
+CRC32C) means a store is packed once and queried later, natively or in wasm.
 
 ## Measured
 
 One machine (Windows, 2C/4T Intel, no CUDA), scalar single-threaded code.
-Timings vary with load; only the deterministic fields are asserted.
+Timings vary with load; only deterministic fields are asserted.
 
-| run | tiles | logical | compressed | ratio | tiles pruned | COUNT / MAX | time |
-|---|---|---|---|---|---|---|---|
-| native, full raw-scan ground truth | 4,096 | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | 6 / 43.70 | 0.43 s |
-| native | 262,144 | **16.00 GiB** | **1,085.00 MiB** | **x15.1** | **99.9374%** | 164 / 45.40 | 32.77 s |
-| wasm32 (Node) | 4,096 | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | 6 / 43.70 | 2.06 s |
-| wasm32 (Node) | 262,144 | 16.00 GiB | 1,085.00 MiB | x15.1 | 99.9374% | 164 / 45.40 | 422.50 s |
+| run | logical | stored | ratio | pruned | result | time |
+|---|---|---|---|---|---|---|
+| native synthetic, full raw-scan ground truth | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | COUNT 6 / MAX 43.70 | ~2 s |
+| native synthetic, 16 GiB | 16.00 GiB | 1,085.00 MiB + 128 MiB zone maps | x15.1 | 99.9374% | COUNT 164 / MAX 45.40 | 39.92 s |
+| wasm32 (Node) synthetic | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | COUNT 6 / MAX 43.70 | ~1.5 s |
+| CSV demo (10,000 rows x 8 cols) | 2.5 MiB | 0.48 MiB | x5.2 | 29/40 tiles | COUNT 11 / MAX 35.00 | < 0.1 s |
+| DuckDB benchmark, 200k rows | 14.49 MiB CSV | 9.90 MiB .xolap | 68.3% of CSV | - | COUNT 201 / MAX 35.00 | pack 1.13 s |
 
-The native and wasm runs produce **identical** `PARAMS` lines at both sizes
-(same compressed arena, same pruning, same COUNT/MAX); CI diffs them.
+The native and wasm runs produce **identical** `PARAMS`/`QUERY` lines (same
+compressed arena, same pruning, same COUNT/MAX); CI diffs them.
+
+## Benchmark vs DuckDB (honest)
+
+`python tools/bench_duckdb.py --rows 200000`, best-of-3 for the table query:
+
+| query | time |
+|---|---|
+| xeno-olap pack (once) | 1.13 s |
+| xeno-olap compressed query | 0.071 s |
+| DuckDB directly on the CSV | 2.329 s |
+| DuckDB on a materialized table | 0.003 s |
+
+So this prototype beats DuckDB on a cold CSV scan, and loses badly (about 20x)
+once DuckDB has a table in memory. The compression on this sinusoid CSV is only
+68% (the synthetic tile benchmark reaches x15.1). The script reports timings and
+checks that the results are equal; it never asserts a speedup.
+
+## Format
+
+`.xolap` = 64-byte header (`XOLAP01`, version, ntiles, rows, cols, arena bytes,
+index bytes, CRC32C) + index (`u64 offsets`, `u8 emax`, `f32 zmin[64]`,
+`f32 zmax[64]` per tile) + compressed arena. CRC32C covers index + arena.
 
 ## Build and run
 
 ```bash
 make native
-./build/olap_native --tiles 4096 --scan-gt   # checks the compressed scan against a full raw scan
+./build/olap_native --tiles 4096 --scan-gt   # synthetic, checked against a raw scan
 ./build/olap_native --tiles 262144            # the full 16 GiB case
+./build/olap_native fuzz 30                  # codec roundtrip on random bit patterns
+
+python tools/make_csv.py build/demo.csv --rows 10000 --cols 8
+./build/olap_native pack build/demo.csv build/demo.xolap
+./build/olap_native info build/demo.xolap
+./build/olap_native query build/demo.xolap --thr 15 --col 3
 
 make wasm ZIG="python -m ziglang"
-node web/test_wasm.mjs 4096 15                # asserts zero wasm imports
+node web/test_wasm.mjs 4096 15              # asserts zero wasm imports
+node web/test_load.mjs build/demo.xolap 15 3 1   # loads the .xolap in wasm
 
-python -m http.server -d web                  # then copy build/olap.wasm to web/ and open the page
+python -m http.server -d web                # copy build/olap.wasm to web/ first
 ```
 
-`web/index.html` is the client-side console: pick a size, run, and read the
-metrics (logical GiB, compressed MiB, pruning, COUNT/MAX, wasm memory).
+`web/index.html` is the client-side console: run the synthetic generator at
+several sizes, or load a `.xolap` file and query it, all in the tab.
 
 ## CI
 
 `.github/workflows/ci.yml`:
 
-- **native**: builds with gcc, runs the 256 MiB case with full raw-scan ground
-  truth, then the full 16 GiB case;
-- **wasm**: builds `wasm32` with Zig, runs it in Node (asserting zero imports),
-  and diffs the wasm `PARAMS` line against the native one.
+- **native**: gcc build; 256 MiB case with full raw-scan ground truth; full
+  16 GiB case; CSV pack/info/query; codec fuzzing;
+- **wasm**: Zig build; Node run asserting zero imports; native/wasm `PARAMS`
+  diff; `.xolap` packed natively and queried in wasm with a `QUERY` diff;
+- **bench**: DuckDB comparison, reported only.
 
 `.github/workflows/pages.yml` deploys the console to GitHub Pages.
 
+## Not done yet
+
+The full SQL layer (AND/OR, ranges, projection, aggregates), Python/npm
+packages, Web Workers/SIMD, and out-of-core streaming are still open. See the
+top-10 list in the issue discussions.
+
 ## Honest limits
 
-- The dataset is synthetic (smooth rotating tiles plus rare injected faults),
-  not a real database; this is a format/engine prototype.
+- The dataset is synthetic (smooth rotating tiles plus rare injected faults);
+  the CSV path is real but simple.
 - It is a scalar reimplementation, **not byte-compatible** with `xeno-dna`'s
   AVX2/OpenMP streams, and its numbers are not the original gate's numbers.
-- "SQL" here means one threshold predicate over the tile column: no parser,
-  no joins, no column selection.
-- The 16 GiB build in a tab is single-threaded, blocks the UI and took 422.5 s
-  in Node (1,091.5 MiB of wasm memory); the page warns before running it.
+- One threshold predicate per query; CSV only, at most 64 columns, padded with
+  zeros to 64; no joins and no SQL parser.
+- The 16 GiB build in a tab is single-threaded and blocks the UI for minutes;
+  the page warns before running it.
 - No GPU or CUDA path is claimed or tested here.

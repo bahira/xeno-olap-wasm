@@ -14,6 +14,8 @@ if (imports.length) {
   process.exit(1);
 }
 const ex = new WebAssembly.Instance(mod, {}).exports;
+const fuzzBad = ex.fuzz(30);
+if (fuzzBad !== 0) { console.error(`wasm fuzz failed: ${fuzzBad} bad tiles`); process.exit(1); }
 const t0 = performance.now();
 const status = ex.run(tiles, thrMilli);
 const ms = performance.now() - t0;

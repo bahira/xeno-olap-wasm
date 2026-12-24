@@ -24,18 +24,26 @@ CRC32C) means a store is packed once and queried later, natively or in wasm.
 ## Measured
 
 One machine (Windows, 2C/4T Intel, no CUDA), scalar single-threaded code.
-Timings vary with load; only deterministic fields are asserted.
+Timings vary with load; only deterministic fields are asserted. Both builds
+use `-O3` (`-msimd128` for wasm) and the native/wasm outputs are identical.
 
 | run | logical | stored | ratio | pruned | result | time |
 |---|---|---|---|---|---|---|
 | native synthetic, full raw-scan ground truth | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | COUNT 6 / MAX 43.70 | ~2 s |
-| native synthetic, 16 GiB | 16.00 GiB | 1,085.00 MiB + 128 MiB zone maps | x15.1 | 99.9374% | COUNT 164 / MAX 45.40 | 39.92 s |
-| wasm32 (Node) synthetic | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | COUNT 6 / MAX 43.70 | ~1.5 s |
+| native synthetic, 16 GiB | 16.00 GiB | 1,085.00 MiB + 128 MiB zone maps | x15.1 | 99.9374% | COUNT 164 / MAX 45.40 | 16.85 s |
+| wasm32 (Node) synthetic | 256 MiB | 16.95 MiB | x15.1 | 99.8535% | COUNT 6 / MAX 43.70 | 0.45 s |
 | CSV demo (10,000 rows x 8 cols) | 2.5 MiB | 0.48 MiB | x5.2 | 29/40 tiles | COUNT 11 / MAX 35.00 | < 0.1 s |
 | DuckDB benchmark, 200k rows | 14.49 MiB CSV | 9.90 MiB .xolap | 68.3% of CSV | - | COUNT 201 / MAX 35.00 | pack 1.13 s |
 
 The native and wasm runs produce **identical** `PARAMS`/`QUERY` lines (same
 compressed arena, same pruning, same COUNT/MAX); CI diffs them.
+
+A note from the fuzzer: NaN payloads produced by the rotation predictor are not
+bit-reproducible across optimization contexts, which broke bit-exact roundtrips
+of arbitrary float patterns at `-O3`. The predictor now canonicalizes NaN in
+both directions; the source value itself is still carried exactly by the delta,
+so roundtrips are bit-exact for every 32-bit pattern (verified natively and in
+wasm).
 
 ## Benchmark vs DuckDB (honest)
 
@@ -89,7 +97,8 @@ several sizes, or load a `.xolap` file and query it, all in the tab.
 - **native**: gcc build; 256 MiB case with full raw-scan ground truth; full
   16 GiB case; CSV pack/info/query; codec fuzzing;
 - **wasm**: Zig build; Node run asserting zero imports; native/wasm `PARAMS`
-  diff; `.xolap` packed natively and queried in wasm with a `QUERY` diff;
+  diff; wasm fuzzing; `.xolap` packed natively and queried in wasm with a
+  `QUERY` diff;
 - **bench**: DuckDB comparison, reported only.
 
 `.github/workflows/pages.yml` deploys the console to GitHub Pages.

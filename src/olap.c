@@ -173,7 +173,14 @@ static void gen_tile(uint64_t tid, float *out) {
 }
 
 static void predict_row(const float *prev, float *prd) {
-    for (int k = 0; k < OLAP_D / 2; k++) rot_pair(prev[2 * k], prev[2 * k + 1], k, &prd[2 * k], &prd[2 * k + 1]);
+    for (int k = 0; k < OLAP_D / 2; k++) {
+        rot_pair(prev[2 * k], prev[2 * k + 1], k, &prd[2 * k], &prd[2 * k + 1]);
+        // NaN payloads are not reproducible across codegen contexts; a fixed
+        // canonical NaN keeps the predictor identical in compress and decompress
+        // (the source value itself is still carried exactly by the delta).
+        if (prd[2 * k] != prd[2 * k]) prd[2 * k] = u2f(0x7FC00000u);
+        if (prd[2 * k + 1] != prd[2 * k + 1]) prd[2 * k + 1] = u2f(0x7FC00000u);
+    }
 }
 
 static inline size_t enc_sv(int32_t v, uint8_t *dst) {
@@ -488,6 +495,27 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
     return status;
 }
 
+static uint32_t fuzz_core(uint32_t iters) {
+    pool_init(64ULL * 1024 * 1024);
+    float *raw = (float *)pool_alloc(TILE_BYTES);
+    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
+    if (!raw || !scratch) return 0xFFFFFFFFu;
+    uint32_t bad = 0;
+    for (uint32_t it = 0; it < iters; it++) {
+        uint64_t h = splitmix64(it + 99);
+        for (int i = 0; i < TILE_FLOATS; i++) {
+            h = splitmix64(h);
+            raw[i] = u2f((uint32_t)h);  // arbitrary bit patterns, including NaN/Inf/denormals
+        }
+        uint8_t em;
+        size_t len = compress_tile(raw, scratch, &em, 0, 0);
+        if (!len) { bad++; continue; }
+        decompress_tile(scratch, g_dec);
+        if (memcmp(raw, g_dec, TILE_BYTES) != 0) bad++;
+    }
+    return bad;
+}
+
 // ---------------------------------------------------------------- CSV / fuzz (native)
 #if !IS_WASM
 static int parse_row(char *line, float *vals, int maxc) {
@@ -643,23 +671,7 @@ static int run_file_info(const char *path) {
 }
 
 static int run_fuzz(uint32_t iters) {
-    pool_init(64ULL * 1024 * 1024);
-    float *raw = (float *)pool_alloc(TILE_BYTES);
-    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
-    if (!raw || !scratch) return 1;
-    uint32_t bad = 0;
-    for (uint32_t it = 0; it < iters; it++) {
-        uint64_t h = splitmix64(it + 99);
-        for (int i = 0; i < TILE_FLOATS; i++) {
-            h = splitmix64(h);
-            raw[i] = u2f((uint32_t)h);  // arbitrary bit patterns, including NaN/Inf/denormals
-        }
-        uint8_t em;
-        size_t len = compress_tile(raw, scratch, &em, 0, 0);
-        if (!len) { bad++; continue; }
-        decompress_tile(scratch, g_dec);
-        if (memcmp(raw, g_dec, TILE_BYTES) != 0) bad++;
-    }
+    uint32_t bad = fuzz_core(iters);
     printf("FUZZ %u tiles of random bit patterns: %s (%u failures)\n", iters, bad ? "FAIL" : "PASS", bad);
     return bad ? 1 : 0;
 }
@@ -712,6 +724,8 @@ __attribute__((export_name("query"))) uint32_t wasm_query(uint32_t thr_milli, in
     g_results[9] = (uint64_t)status;
     return (uint32_t)status;
 }
+
+__attribute__((export_name("fuzz"))) uint32_t wasm_fuzz(uint32_t iters) { return fuzz_core(iters); }
 #endif
 
 // ---------------------------------------------------------------- native CLI

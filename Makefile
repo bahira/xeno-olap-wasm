@@ -1,7 +1,7 @@
 CC ?= gcc
-CFLAGS ?= -O2 -ffp-contract=off -Wall -Wextra
+CFLAGS ?= -O3 -ffp-contract=off -Wall -Wextra
 ZIG ?= python -m ziglang
-WASM_FLAGS = -target wasm32-freestanding -O2 -nostdlib -ffp-contract=off -Wl,--no-entry -Wl,--export-memory
+WASM_FLAGS = -target wasm32-freestanding -O3 -msimd128 -nostdlib -ffp-contract=off -Wl,--no-entry -Wl,--export-memory
 
 native: build/olap_native
 

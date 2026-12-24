@@ -259,6 +259,10 @@ static void decompress_tile(const uint8_t *in, float *tile) {
 }
 
 static uint64_t milli(float v) { return v <= 0.0f ? 0 : (uint64_t)(v * 1000.0f + 0.5f); }
+// Signed variant for aggregates (min can be negative); encoded as two's complement.
+static uint64_t smilli(float v) {
+    return (uint64_t)(int64_t)(v >= 0 ? v * 1000.0f + 0.5f : v * 1000.0f - 0.5f);
+}
 
 // ---------------------------------------------------------------- CRC32C
 static uint32_t g_crc_table[256];
@@ -430,7 +434,207 @@ static int store_load(const uint8_t *blob, size_t len, Store *st) {
     return 0;
 }
 
-// ---------------------------------------------------------------- synthetic run
+// ---------------------------------------------------------------- SQL subset
+// Grammar: SELECT agg[, agg]* FROM name [WHERE cond (AND cond)*]
+// agg: count(*) | min(cN) | max(cN) | sum(cN); cond: cN op number
+// op: > >= < <= = != <>. AND only, so every conjunct can prune with zone maps.
+
+typedef struct { uint8_t kind; uint8_t col; } SqlAgg;   // 0 count*, 1 min, 2 max, 3 sum
+typedef struct { uint8_t col; uint8_t op; float v; } SqlCond;  // 0 >, 1 >=, 2 <, 3 <=, 4 =, 5 !=
+typedef struct { SqlAgg aggs[4]; int n_aggs; SqlCond conds[8]; int n_conds; } SqlQuery;
+typedef struct { const char *s; size_t n, i; } SqlParser;
+
+static int sql_lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static int sql_ident(int c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; }
+static void sql_ws(SqlParser *p) {
+    while (p->i < p->n && (p->s[p->i] == ' ' || p->s[p->i] == '\t' || p->s[p->i] == '\n' || p->s[p->i] == '\r')) p->i++;
+}
+static int sql_word(SqlParser *p, const char *w) {
+    sql_ws(p);
+    size_t L = 0;
+    while (w[L]) L++;
+    if (p->i + L > p->n) return 0;
+    for (size_t k = 0; k < L; k++) if (sql_lower(p->s[p->i + k]) != w[k]) return 0;
+    if (L && sql_ident(sql_lower(w[L - 1])) && p->i + L < p->n && sql_ident(sql_lower(p->s[p->i + L]))) return 0;
+    p->i += L;
+    return 1;
+}
+static int sql_col(SqlParser *p, int *col) {
+    sql_ws(p);
+    if (p->i >= p->n || sql_lower(p->s[p->i]) != 'c') return 0;
+    size_t j = p->i + 1, v = 0, d = 0;
+    while (j < p->n && p->s[j] >= '0' && p->s[j] <= '9') { v = v * 10 + (size_t)(p->s[j] - '0'); j++; d++; }
+    if (!d || v >= OLAP_D) return 0;
+    p->i = j;
+    *col = (int)v;
+    return 1;
+}
+static int sql_num(SqlParser *p, float *out) {
+    sql_ws(p);
+    size_t j = p->i;
+    int neg = 0;
+    if (j < p->n && (p->s[j] == '-' || p->s[j] == '+')) { neg = p->s[j] == '-'; j++; }
+    double v = 0;
+    int d = 0;
+    while (j < p->n && p->s[j] >= '0' && p->s[j] <= '9') { v = v * 10 + (p->s[j] - '0'); j++; d++; }
+    if (j < p->n && p->s[j] == '.') {
+        j++;
+        double f = 0.1;
+        while (j < p->n && p->s[j] >= '0' && p->s[j] <= '9') { v += (p->s[j] - '0') * f; f *= 0.1; j++; d++; }
+    }
+    if (!d) return 0;
+    if (j < p->n && (p->s[j] == 'e' || p->s[j] == 'E')) {
+        size_t k = j + 1;
+        int eneg = 0, e = 0, ed = 0;
+        if (k < p->n && (p->s[k] == '-' || p->s[k] == '+')) { eneg = p->s[k] == '-'; k++; }
+        while (k < p->n && p->s[k] >= '0' && p->s[k] <= '9') { e = e * 10 + (p->s[k] - '0'); k++; ed++; }
+        if (ed) {
+            while (e--) v = eneg ? v / 10.0 : v * 10.0;
+            j = k;
+        }
+    }
+    p->i = j;
+    *out = (float)(neg ? -v : v);
+    return 1;
+}
+
+static int sql_parse(const char *s, size_t n, SqlQuery *q) {
+    SqlParser p = { s, n, 0 };
+    q->n_aggs = 0;
+    q->n_conds = 0;
+    if (!sql_word(&p, "select")) return 1;
+    while (1) {
+        if (q->n_aggs >= 4) return 1;
+        SqlAgg *a = &q->aggs[q->n_aggs];
+        int col = 0;
+        if (sql_word(&p, "count")) {
+            if (!sql_word(&p, "(") || !sql_word(&p, "*") || !sql_word(&p, ")")) return 1;
+            a->kind = 0;
+            a->col = 0;
+        } else if (sql_word(&p, "min")) {
+            a->kind = 1;
+            if (!sql_word(&p, "(") || !sql_col(&p, &col) || !sql_word(&p, ")")) return 1;
+            a->col = (uint8_t)col;
+        } else if (sql_word(&p, "max")) {
+            a->kind = 2;
+            if (!sql_word(&p, "(") || !sql_col(&p, &col) || !sql_word(&p, ")")) return 1;
+            a->col = (uint8_t)col;
+        } else if (sql_word(&p, "sum")) {
+            a->kind = 3;
+            if (!sql_word(&p, "(") || !sql_col(&p, &col) || !sql_word(&p, ")")) return 1;
+            a->col = (uint8_t)col;
+        } else return 1;
+        q->n_aggs++;
+        if (sql_word(&p, ",")) continue;
+        break;
+    }
+    if (!sql_word(&p, "from")) return 1;
+    sql_ws(&p);
+    while (p.i < p.n && sql_ident(sql_lower(p.s[p.i]))) p.i++;
+    if (sql_word(&p, "where")) {
+        while (1) {
+            if (q->n_conds >= 8) return 1;
+            SqlCond *c = &q->conds[q->n_conds];
+            int col = 0;
+            if (!sql_col(&p, &col)) return 1;
+            sql_ws(&p);
+            if (p.i >= p.n) return 1;
+            char o = p.s[p.i];
+            uint8_t op;
+            if (o == '>') { p.i++; if (p.i < p.n && p.s[p.i] == '=') { op = 1; p.i++; } else op = 0; }
+            else if (o == '<') {
+                p.i++;
+                if (p.i < p.n && p.s[p.i] == '=') { op = 3; p.i++; }
+                else if (p.i < p.n && p.s[p.i] == '>') { op = 5; p.i++; }
+                else op = 2;
+            } else if (o == '=') { p.i++; op = 4; }
+            else if (o == '!') { p.i++; if (p.i >= p.n || p.s[p.i] != '=') return 1; p.i++; op = 5; }
+            else return 1;
+            if (!sql_num(&p, &c->v)) return 1;
+            c->col = (uint8_t)col;
+            c->op = op;
+            q->n_conds++;
+            if (sql_word(&p, "and")) continue;
+            break;
+        }
+    }
+    sql_ws(&p);
+    return p.i == p.n ? 0 : 1;
+}
+
+static int sql_cond_possible(const SqlCond *c, float zmin, float zmax) {
+    switch (c->op) {
+        case 0: return zmax > c->v;
+        case 1: return zmax >= c->v;
+        case 2: return zmin < c->v;
+        case 3: return zmin <= c->v;
+        case 4: return !(c->v < zmin || c->v > zmax);
+        default: return !(zmin == zmax && zmin == c->v);
+    }
+}
+static int sql_cond_match(const SqlCond *c, float v) {
+    switch (c->op) {
+        case 0: return v > c->v;
+        case 1: return v >= c->v;
+        case 2: return v < c->v;
+        case 3: return v <= c->v;
+        case 4: return v == c->v;
+        default: return v != c->v;
+    }
+}
+
+typedef struct { uint64_t count; double sum; float mn, mx; } AggState;
+
+static void sql_scan(const Store *st, const SqlQuery *q, int use_pruning,
+                     uint64_t *out, uint64_t *pruned) {
+    AggState as[4];
+    for (int k = 0; k < q->n_aggs; k++) { as[k].count = 0; as[k].sum = 0.0; as[k].mn = 3.4028235e38f; as[k].mx = -3.4028235e38f; }
+    const float *zmin = st_zmin(st), *zmax = st_zmax(st);
+    for (uint32_t tid = 0; tid < st->ntiles; tid++) {
+        if (use_pruning) {
+            int skip = 0;
+            for (int c = 0; c < q->n_conds && !skip; c++) {
+                int col = q->conds[c].col;
+                if (!sql_cond_possible(&q->conds[c], zmin[(size_t)tid * OLAP_D + col], zmax[(size_t)tid * OLAP_D + col])) skip = 1;
+            }
+            if (skip) { (*pruned)++; continue; }
+        }
+        decompress_tile(st->arena + st_offs(st)[tid], g_dec);
+        for (int t = 0; t < OLAP_T; t++) {
+            const float *row = g_dec + t * OLAP_D;
+            int ok = 1;
+            for (int c = 0; c < q->n_conds; c++)
+                if (!sql_cond_match(&q->conds[c], row[q->conds[c].col])) { ok = 0; break; }
+            if (!ok) continue;
+            for (int k = 0; k < q->n_aggs; k++) {
+                float v = row[q->aggs[k].col];
+                as[k].count++;
+                as[k].sum += (double)v;
+                if (v < as[k].mn) as[k].mn = v;
+                if (v > as[k].mx) as[k].mx = v;
+            }
+        }
+    }
+    for (int k = 0; k < q->n_aggs; k++) {
+        if (q->aggs[k].kind == 0) out[k] = as[k].count;
+        else if (q->aggs[k].kind == 1) out[k] = as[k].count ? smilli(as[k].mn) : 0;
+        else if (q->aggs[k].kind == 2) out[k] = as[k].count ? smilli(as[k].mx) : 0;
+        else out[k] = smilli((float)as[k].sum);
+    }
+}
+
+static int sql_exec(const Store *st, const SqlQuery *q, uint64_t *out, uint64_t *pruned,
+                    int check, uint64_t *gt, uint64_t *gt_pruned) {
+    *pruned = 0;
+    *gt_pruned = 0;
+    sql_scan(st, q, 1, out, pruned);
+    if (!check) return 0;
+    sql_scan(st, q, 0, gt, gt_pruned);
+    for (int k = 0; k < q->n_aggs; k++) if (out[k] != gt[k]) return 3;
+    return 0;
+}
+
+
 // res: 0 tiles, 1 logical bytes, 2 arena bytes, 3 pruned tiles, 4 count,
 //      5 max_milli, 6 roundtrip errors, 7 gt count, 8 gt max_milli.
 static int store_finalize(const Store *st, float thr, int scan_gt, uint64_t *res) {
@@ -677,7 +881,31 @@ static int run_fuzz(uint32_t iters) {
     uint32_t bad = fuzz_core(iters);
     printf("FUZZ %u tiles of random bit patterns: %s (%u failures)\n", iters, bad ? "FAIL" : "PASS", bad);
     return bad ? 1 : 0;
+}static int run_sql_file(const char *path, const char *sql, int check) {
+    pool_init(64ULL * 1024 * 1024);
+    size_t len = 0;
+    uint8_t *blob = read_file(path, &len);
+    if (!blob) { fprintf(stderr, "sql: cannot read %s\n", path); return 1; }
+    Store st;
+    int ls = store_load(blob, len, &st);
+    if (ls) { printf("SQL ntiles=0 n_aggs=0 pruned=0 agg0=0 agg1=0 agg2=0 agg3=0 status=%d\n", 4 + ls); return 1; }
+    SqlQuery q;
+    if (sql_parse(sql, strlen(sql), &q)) {
+        printf("SQL ntiles=%u n_aggs=0 pruned=0 agg0=0 agg1=0 agg2=0 agg3=0 status=6\n", st.ntiles);
+        return 1;
+    }
+    uint64_t out[4] = {0, 0, 0, 0}, pruned = 0, gt[4] = {0, 0, 0, 0}, gtp = 0;
+    int status = sql_exec(&st, &q, out, &pruned, check, gt, &gtp);
+    printf("SQL ntiles=%u n_aggs=%d pruned=%llu agg0=%lld agg1=%lld agg2=%lld agg3=%lld status=%d\n",
+           st.ntiles, q.n_aggs, (unsigned long long)pruned,
+           (long long)out[0], (long long)out[1], (long long)out[2], (long long)out[3], status);
+    if (check)
+        printf("GT pruned=%llu agg0=%lld agg1=%lld agg2=%lld agg3=%lld\n",
+               (unsigned long long)gtp, (long long)gt[0], (long long)gt[1],
+               (long long)gt[2], (long long)gt[3]);
+    return status;
 }
+
 #endif
 
 // ---------------------------------------------------------------- wasm ABI
@@ -838,6 +1066,24 @@ __attribute__((export_name("build_range"))) uint32_t wasm_build_range(uint32_t s
 __attribute__((export_name("chunk_ptr"))) uint32_t chunk_ptr(void) { return (uint32_t)(size_t)g_chunk; }
 __attribute__((export_name("chunk_len"))) uint32_t chunk_len(void) { return g_chunk_len; }
 
+__attribute__((export_name("sql"))) uint32_t wasm_sql(uint32_t ptr, uint32_t len, uint32_t check) {
+    SqlQuery q;
+    if (sql_parse((const char *)(size_t)ptr, len, &q)) { g_results[9] = 6; return 6; }
+    uint64_t out[4] = {0, 0, 0, 0}, pruned = 0, gt[4] = {0, 0, 0, 0}, gtp = 0;
+    int status = sql_exec(&g_file_store, &q, out, &pruned, (int)check, gt, &gtp);
+    g_results[0] = g_file_store.ntiles;
+    g_results[1] = (uint64_t)g_file_store.ntiles * TILE_BYTES;
+    g_results[2] = g_file_store.arena_bytes;
+    g_results[3] = pruned;
+    g_results[4] = out[0];
+    g_results[5] = out[1];
+    g_results[6] = out[2];
+    g_results[7] = out[3];
+    g_results[8] = (uint64_t)q.n_aggs;
+    g_results[9] = (uint64_t)status;
+    return (uint32_t)status;
+}
+
 __attribute__((export_name("fuzz"))) uint32_t wasm_fuzz(uint32_t iters) { return fuzz_core(iters); }
 #endif
 
@@ -851,13 +1097,15 @@ static void usage(const char *argv0) {
             "  %s [--tiles N] [--thr X] [--scan-gt]      synthetic run\n"
             "  %s pack INPUT.csv OUTPUT.xolap\n"
             "  %s query FILE.xolap [--thr X] [--col K] [--no-check]\n"
+            "  %s sql FILE.xolap \"SELECT count(*), max(c3) FROM t WHERE c3 > 15\"\n"
             "  %s info FILE.xolap\n"
-            "  %s fuzz [ITERS]\n", argv0, argv0, argv0, argv0, argv0);
+            "  %s fuzz [ITERS]\n", argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "pack") || !strcmp(argv[1], "query")
-                     || !strcmp(argv[1], "info") || !strcmp(argv[1], "fuzz"))) {
+                     || !strcmp(argv[1], "info") || !strcmp(argv[1], "fuzz")
+                     || !strcmp(argv[1], "sql"))) {
         if (!strcmp(argv[1], "pack")) {
             if (argc < 4) { usage(argv[0]); return 2; }
             return run_csv_pack(argv[2], argv[3]);
@@ -865,6 +1113,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "info")) {
             if (argc < 3) { usage(argv[0]); return 2; }
             return run_file_info(argv[2]);
+        }
+        if (!strcmp(argv[1], "sql")) {
+            if (argc < 4) { usage(argv[0]); return 2; }
+            return run_sql_file(argv[2], argv[3], 1);
         }
         if (!strcmp(argv[1], "fuzz")) return run_fuzz(argc > 2 ? (uint32_t)strtoul(argv[2], 0, 10) : 50);
         const char *path = 0;

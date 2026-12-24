@@ -14,7 +14,8 @@ An independent, scalar reimplementation of the XENO-OLAP-16G idea from
 A scan of `WHERE col > threshold` skips a tile without decompressing it when
 its zone map cannot contain a match. Pruning is exact: a skipped tile cannot
 contain a match, and the CLI checks `COUNT`/`MAX` against a full decompressed
-scan.
+scan. A SQL subset runs on top: `SELECT count(*), min(cN), max(cN), sum(cN)
+FROM t WHERE cond AND cond ...`.
 
 The same C file compiles natively (gcc) and to `wasm32` freestanding with
 **zero imports** (Zig/clang, `-nostdlib`), so the engine runs in a browser tab.
@@ -82,6 +83,7 @@ python tools/make_csv.py build/demo.csv --rows 10000 --cols 8
 ./build/olap_native pack build/demo.csv build/demo.xolap
 ./build/olap_native info build/demo.xolap
 ./build/olap_native query build/demo.xolap --thr 15 --col 3
+./build/olap_native sql build/demo.xolap "SELECT count(*), max(c3), min(c1), sum(c0) FROM t WHERE c3 > 15 AND c1 > -5"
 
 make wasm ZIG="python -m ziglang"
 node web/test_wasm.mjs 4096 15              # asserts zero wasm imports
@@ -98,20 +100,21 @@ several sizes, or load a `.xolap` file and query it, all in the tab.
 `.github/workflows/ci.yml`:
 
 - **native**: gcc build; 256 MiB case with full raw-scan ground truth; full
-  16 GiB case; CSV pack/info/query; codec fuzzing;
+  16 GiB case; CSV pack/info/query; SQL subset checked against a full scan;
+  codec fuzzing;
 - **wasm**: Zig build; Node run asserting zero imports; native/wasm `PARAMS`
   diff; wasm fuzzing; parallel-build ABI test (worker ranges appended in order
   must equal a single-instance run); `.xolap` packed natively and queried in
-  wasm with a `QUERY` diff;
+  wasm with a `QUERY` diff; SQL cross-checked native vs wasm;
 - **bench**: DuckDB comparison, reported only.
 
 `.github/workflows/pages.yml` deploys the console to GitHub Pages.
 
 ## Not done yet
 
-The full SQL layer (AND/OR, ranges, projection, aggregates), Python/npm
-packages, Web Workers/SIMD, and out-of-core streaming are still open. See the
-top-10 list in the issue discussions.
+The full SQL layer (OR, joins, projection, a real parser), Python/npm packages,
+and out-of-core streaming are still open. See the top-10 list in the issue
+discussions.
 
 ## Honest limits
 

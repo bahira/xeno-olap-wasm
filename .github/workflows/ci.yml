@@ -23,6 +23,8 @@ jobs:
           ./build/olap_native info build/demo.xolap
           ./build/olap_native query build/demo.xolap --thr 15 --col 3
           ./build/olap_native query build/demo.xolap --thr 15
+      - name: SQL subset (AND + aggregates) checked against a full scan
+        run: ./build/olap_native sql build/demo.xolap "SELECT count(*), max(c3), min(c1), sum(c0) FROM t WHERE c3 > 15 AND c1 > -5"
       - name: Fuzz the codec on arbitrary float bit patterns
         run: ./build/olap_native fuzz 30
 
@@ -56,6 +58,13 @@ jobs:
           node web/test_load.mjs build/demo.xolap 15 3 1 | grep '^QUERY' > build/wasm.query
           diff -u build/native.query build/wasm.query
           echo "wasm loads the .xolap and finds the same rows as native"
+      - name: SQL cross-check (native vs wasm)
+        run: |
+          Q="SELECT count(*), max(c3), min(c1), sum(c0) FROM t WHERE c3 > 15 AND c1 > -5"
+          ./build/olap_native sql build/demo.xolap "$Q" | grep '^SQL' > build/native.sql
+          node web/test_sql.mjs build/demo.xolap "$Q" | grep '^SQL' > build/wasm.sql
+          diff -u build/native.sql build/wasm.sql
+          echo "wasm SQL matches native SQL"
 
   bench:
     runs-on: ubuntu-latest

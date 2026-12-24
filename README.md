@@ -20,6 +20,9 @@ The same C file compiles natively (gcc) and to `wasm32` freestanding with
 **zero imports** (Zig/clang, `-nostdlib`), so the engine runs in a browser tab.
 A persistent `.xolap` format (64-byte header, offsets, emax, zone maps, arena,
 CRC32C) means a store is packed once and queried later, natively or in wasm.
+The page can also build in parallel: Web Workers compress disjoint tile ranges
+and the main instance appends their serialized chunks in order (the ABI is
+tested in Node; the Worker plumbing itself needs a browser).
 
 ## Measured
 
@@ -97,8 +100,9 @@ several sizes, or load a `.xolap` file and query it, all in the tab.
 - **native**: gcc build; 256 MiB case with full raw-scan ground truth; full
   16 GiB case; CSV pack/info/query; codec fuzzing;
 - **wasm**: Zig build; Node run asserting zero imports; native/wasm `PARAMS`
-  diff; wasm fuzzing; `.xolap` packed natively and queried in wasm with a
-  `QUERY` diff;
+  diff; wasm fuzzing; parallel-build ABI test (worker ranges appended in order
+  must equal a single-instance run); `.xolap` packed natively and queried in
+  wasm with a `QUERY` diff;
 - **bench**: DuckDB comparison, reported only.
 
 `.github/workflows/pages.yml` deploys the console to GitHub Pages.
@@ -117,6 +121,8 @@ top-10 list in the issue discussions.
   AVX2/OpenMP streams, and its numbers are not the original gate's numbers.
 - One threshold predicate per query; CSV only, at most 64 columns, padded with
   zeros to 64; no joins and no SQL parser.
-- The 16 GiB build in a tab is single-threaded and blocks the UI for minutes;
-  the page warns before running it.
+- The 16 GiB build in a tab is single-threaded when workers are unavailable and
+  blocks the UI; with workers the tab stays responsive but peak memory is
+  higher (one wasm instance per worker). The Worker plumbing is not covered by
+  CI, only the wasm ABI it drives.
 - No GPU or CUDA path is claimed or tested here.

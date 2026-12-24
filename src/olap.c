@@ -433,14 +433,8 @@ static int store_load(const uint8_t *blob, size_t len, Store *st) {
 // ---------------------------------------------------------------- synthetic run
 // res: 0 tiles, 1 logical bytes, 2 arena bytes, 3 pruned tiles, 4 count,
 //      5 max_milli, 6 roundtrip errors, 7 gt count, 8 gt max_milli.
-static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
-    if (tiles == 0) return 5;
-    size_t cap_hint = (size_t)tiles * 4600 + index_bytes_for(tiles)
-                    + (size_t)4 * TILE_BYTES + (size_t)16 * 1024 * 1024;
-    pool_init(cap_hint);
-    Store st;
-    if (!build_generated(tiles, &st, 0)) return 1;
-
+static int store_finalize(const Store *st, float thr, int scan_gt, uint64_t *res) {
+    uint32_t tiles = st->ntiles;
     uint64_t errs = 0;
     float *raw = (float *)pool_alloc(TILE_BYTES);
     if (!raw) return 1;
@@ -448,18 +442,17 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
     for (uint32_t i = 0; i < checks; i++) {
         uint64_t tid = splitmix64((uint64_t)i + 42) % tiles;
         gen_tile(tid, raw);
-        decompress_tile(st.arena + st_offs(&st)[tid], g_dec);
+        decompress_tile(st->arena + st_offs(st)[tid], g_dec);
         if (memcmp(raw, g_dec, TILE_BYTES) != 0) errs++;
     }
 
     uint64_t count = 0, pruned = 0, gt_count = 0;
     float maxv = -1.0f, gt_max = -1.0f;
     for (uint32_t tid = 0; tid < tiles; tid++) {
-        float *pow2e = 0; (void)pow2e;
-        uint8_t em = st_emax(&st)[tid];
+        uint8_t em = st_emax(st)[tid];
         float bound = (em == 0) ? 0.0f : (em >= 254 ? 3.4028235e38f : u2f((uint32_t)(em + 1) << 23));
         if (bound <= thr) { pruned++; continue; }
-        decompress_tile(st.arena + st_offs(&st)[tid], g_dec);
+        decompress_tile(st->arena + st_offs(st)[tid], g_dec);
         for (int k = 0; k < TILE_FLOATS; k++)
             if (g_dec[k] > thr) { count++; if (g_dec[k] > maxv) maxv = g_dec[k]; }
     }
@@ -485,7 +478,7 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
 
     res[0] = tiles;
     res[1] = (uint64_t)tiles * TILE_BYTES;
-    res[2] = st.arena_bytes;
+    res[2] = st->arena_bytes;
     res[3] = pruned;
     res[4] = count;
     res[5] = milli(maxv);
@@ -493,6 +486,16 @@ static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
     res[7] = gt_count;
     res[8] = milli(gt_max);
     return status;
+}
+
+static int run_all(uint32_t tiles, float thr, int scan_gt, uint64_t *res) {
+    if (tiles == 0) return 5;
+    size_t cap_hint = (size_t)tiles * 4600 + index_bytes_for(tiles)
+                    + (size_t)4 * TILE_BYTES + (size_t)16 * 1024 * 1024;
+    pool_init(cap_hint);
+    Store st;
+    if (!build_generated(tiles, &st, 0)) return 1;
+    return store_finalize(&st, thr, scan_gt, res);
 }
 
 static uint32_t fuzz_core(uint32_t iters) {
@@ -724,6 +727,116 @@ __attribute__((export_name("query"))) uint32_t wasm_query(uint32_t thr_milli, in
     g_results[9] = (uint64_t)status;
     return (uint32_t)status;
 }
+
+// ---- parallel build: workers build ranges, the main instance appends them ----
+static Store g_build_store;
+static uint32_t g_build_next;
+static uint8_t *g_chunk;
+static uint32_t g_chunk_len;
+
+__attribute__((export_name("begin"))) uint32_t wasm_begin(uint32_t tiles) {
+    if (tiles == 0) return 5;
+    pool_init(0);
+    g_build_store.ntiles = tiles;
+    g_build_store.arena = 0;
+    g_build_store.arena_bytes = 0;
+    size_t ib = index_bytes_for(tiles);
+    g_build_store.index = (uint8_t *)pool_alloc(ib);
+    if (!g_build_store.index) return 1;
+    memset(g_build_store.index, 0, ib);
+    g_build_next = 0;
+    return 0;
+}
+
+// Chunk layout per tile: u32 len | u32 emax | f32 zmax[64] | payload[len].
+__attribute__((export_name("append"))) uint32_t wasm_append(uint32_t ptr, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)(size_t)ptr;
+    const uint8_t *end = p + len;
+    while (p < end) {
+        if ((size_t)(end - p) < 8 + OLAP_D * 4) return 2;
+        uint32_t tl = rd_u32(p); p += 4;
+        uint32_t em = rd_u32(p); p += 4;
+        const uint8_t *zm = p; p += OLAP_D * 4;
+        if ((size_t)(end - p) < tl) return 2;
+        if (g_build_next >= g_build_store.ntiles) return 3;
+        uint8_t *dst = (uint8_t *)pool_alloc(tl);
+        if (!dst) return 1;
+        if (!g_build_store.arena) g_build_store.arena = dst;
+        memcpy(dst, p, tl);
+        p += tl;
+        st_offs(&g_build_store)[g_build_next] = (uint64_t)(dst - g_build_store.arena);
+        st_emax(&g_build_store)[g_build_next] = (uint8_t)em;
+        for (int d = 0; d < OLAP_D; d++) {
+            float v;
+            memcpy(&v, zm + d * 4, 4);
+            st_zmax(&g_build_store)[(size_t)g_build_next * OLAP_D + d] = v;
+        }
+        g_build_store.arena_bytes += tl;
+        g_build_next++;
+    }
+    return 0;
+}
+
+__attribute__((export_name("finish"))) uint32_t wasm_finish(uint32_t thr_milli) {
+    if (g_build_next != g_build_store.ntiles) return 4;
+    uint64_t res[9];
+    int status = store_finalize(&g_build_store, (float)thr_milli / 1000.0f, 0, res);
+    for (int i = 0; i < 9; i++) g_results[i] = res[i];
+    g_results[9] = (uint64_t)status;
+    return (uint32_t)status;
+}
+
+// Worker side: build tiles [start, start+count) and serialize them as a chunk.
+__attribute__((export_name("build_range"))) uint32_t wasm_build_range(uint32_t start, uint32_t count) {
+    if (count == 0) return 5;
+    pool_init(0);
+    Store st;
+    st.ntiles = count;
+    size_t ib = index_bytes_for(count);
+    st.index = (uint8_t *)pool_alloc(ib);
+    if (!st.index) return 1;
+    memset(st.index, 0, ib);
+    float *raw = (float *)pool_alloc(TILE_BYTES);
+    uint8_t *scratch = (uint8_t *)pool_alloc(TILE_SCRATCH);
+    uint32_t *lens = (uint32_t *)pool_alloc((size_t)count * 4);
+    if (!raw || !scratch || !lens) return 1;
+    uint8_t *arena = 0;
+    uint64_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        gen_tile(start + i, raw);
+        float *zm = st_zmin(&st) + (size_t)i * OLAP_D;
+        float *zx = st_zmax(&st) + (size_t)i * OLAP_D;
+        size_t len = compress_tile(raw, scratch, &st_emax(&st)[i], zm, zx);
+        if (!len) return 4;
+        uint8_t *dst = (uint8_t *)pool_alloc(len);
+        if (!dst) return 1;
+        if (!arena) arena = dst;
+        memcpy(dst, scratch, len);
+        st_offs(&st)[i] = (uint64_t)(dst - arena);
+        lens[i] = (uint32_t)len;
+        used += len;
+    }
+    st.arena = arena;
+    st.arena_bytes = used;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < count; i++) total += 8 + OLAP_D * 4 + lens[i];
+    uint8_t *chunk = (uint8_t *)pool_alloc(total);
+    if (!chunk) return 1;
+    uint8_t *w = chunk;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t tl = lens[i];
+        wr_u32(w, tl); w += 4;
+        wr_u32(w, st_emax(&st)[i]); w += 4;
+        memcpy(w, st_zmax(&st) + (size_t)i * OLAP_D, OLAP_D * 4); w += OLAP_D * 4;
+        memcpy(w, arena + st_offs(&st)[i], tl); w += tl;
+    }
+    g_chunk = chunk;
+    g_chunk_len = total;
+    return 0;
+}
+
+__attribute__((export_name("chunk_ptr"))) uint32_t chunk_ptr(void) { return (uint32_t)(size_t)g_chunk; }
+__attribute__((export_name("chunk_len"))) uint32_t chunk_len(void) { return g_chunk_len; }
 
 __attribute__((export_name("fuzz"))) uint32_t wasm_fuzz(uint32_t iters) { return fuzz_core(iters); }
 #endif

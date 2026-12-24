@@ -39,6 +39,8 @@ jobs:
         run: make wasm ZIG="python -m ziglang"
       - name: Run in Node (asserts zero imports)
         run: node web/test_wasm.mjs 4096 15
+      - name: Parallel build ABI (worker ranges -> append -> finish == run)
+        run: node web/test_parallel.mjs 4096 15 1000
       - name: Cross-check wasm against native on the same tiles
         run: |
           make native

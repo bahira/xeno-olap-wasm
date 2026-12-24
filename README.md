@@ -129,3 +129,15 @@ discussions.
   higher (one wasm instance per worker). The Worker plumbing is not covered by
   CI, only the wasm ABI it drives.
 - No GPU or CUDA path is claimed or tested here.
+
+## Repeated on DGX Spark (GB10, aarch64, scalar native, warm page cache)
+
+| logical | stored arena | pruned | query | time |
+|---:|---:|---:|---|---:|
+| 0.25 GiB (4096 tiles) | 16.95 MiB | 99.8535% | COUNT=6 MAX=43.70 | 0.12 s |
+| 16.00 GiB (262144 tiles) | 1,085.00 MiB | 99.9374% | COUNT=164 MAX=45.40 | 6.67 s |
+| 64.00 GiB (1048576 tiles) | 4,340.01 MiB | 99.9385% | COUNT=645 MAX=45.40 | 27.06 s |
+
+All three matched full ground truth with `errs=0`; the 64 GiB logical table fits in
+4.3 GiB of unified LPDDR5X. Time scales linearly with tile count (scalar single-threaded
+loop, memory bandwidth not yet the bound).
